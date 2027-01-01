@@ -41,6 +41,12 @@ require_once($CFG->dirroot . '/grade/grading/form/lib.php');
  * @license   http://www.gnu.org/copyleft/gpl.html GNU GPL v3 or later
  */
 class va {
+    /** @var string An uploaded video is being converted. */
+    const CONVERSION_CONVERTING = 'converting';
+
+    /** @var string An uploaded video could not be converted. */
+    const CONVERSION_FAILED = 'failed';
+
     /**
      * Component name for this plugin.
      *
@@ -60,6 +66,13 @@ class va {
      * @var string
      */
     const TABLE_GRADES = 'videoassessment_grades';
+
+    /**
+     * Grader types whose saved assessment locks the learner's video.
+     *
+     * @var string[]
+     */
+    const LOCKING_GRADER_TYPES = ['self', 'peer', 'teacher', 'class'];
 
     /**
      * Filter flag: show all videos.
@@ -208,6 +221,7 @@ class va {
             // to undefined when JS toggles state.
             'startrecoding',
             'stoprecording',
+            'processingrecording',
             'pause',
             'resumerecording',
             'errorcapturingmedia',
@@ -248,7 +262,16 @@ class va {
 
         $this->action = $action;
 
-        $mutatingactions = ['peeradd', 'peerdel', 'randompeer', 'assocadd', 'assocdel', 'videodel', 'deletevideo'];
+        $mutatingactions = [
+            'peeradd',
+            'peerdel',
+            'randompeer',
+            'assocadd',
+            'assocdel',
+            'videodel',
+            'deletevideo',
+            'resetsubmission',
+        ];
 
         if (in_array($action, $mutatingactions)) {
             require_sesskey();
@@ -280,6 +303,9 @@ class va {
             case 'deletevideo':
                 $this->delete_one_video_by_id();
                 break;
+            case 'resetsubmission':
+                $this->view_reset_submission();
+                break;
             case 'downloadxls':
                 $this->download_xls_report();
                 break;
@@ -297,6 +323,15 @@ class va {
             $PAGE->set_pagelayout('report');
             $PAGE->requires->css(new \moodle_url('/mod/videoassessment/view.css', $cssrev));
             $PAGE->requires->css('/mod/videoassessment/font/font-awesome/css/font-awesome.min.css');
+        }
+
+        // These checks run before the header is generated, so a refusal
+        // renders as a normal error page and a redirect carries its notice.
+        if ($action == 'report') {
+            $this->require_report_access(optional_param('userid', 0, PARAM_INT));
+        }
+        if ($action == 'assess') {
+            $this->guard_assess_request();
         }
 
         if ($action == 'report' || $action == 'publish' || $action == 'upload') {
@@ -391,6 +426,8 @@ class va {
                 );
                 $templatearray = [
                     "[[student name]]" => $USER->firstname . ' ' . $USER->lastname,
+                    "[[link to self-assessment page]]" => $url->out(false),
+                    // The old name, for templates in backups made before the rename.
                     "[[insert link to self-assessment page]]" => $url->out(false),
                     "[[teacher name]]" => current($teachers)->firstname . ' ' . current($teachers)->lastname,
                 ];
@@ -423,6 +460,41 @@ class va {
                 return $ismailsent;
             }
         }
+    }
+
+    /**
+     * Tell a learner that AI feedback waits until they accept the AI policy.
+     *
+     * A submitted video goes to the AI only after its learner has accepted the
+     * site's AI usage policy. The policy is shown on the AI feedback page, which
+     * a learner who only uploads may never open, so the upload got no feedback
+     * and nothing said why.
+     *
+     * @return string HTML, empty when the learner has accepted or the activity
+     *     does not send submitted videos to the AI.
+     */
+    public function ai_policy_notice(): string {
+        global $OUTPUT, $USER;
+        if (
+            empty($this->va->aifeedback) || empty($this->va->aifeedbackauto) || $this->is_teacher()
+            || !aifeedback\attempt_manager::site_ready()
+            || \core_ai\manager::get_user_policy_status((int)$USER->id)
+        ) {
+            return '';
+        }
+        // A real button: a link styled as one takes the warning's text colour,
+        // which cannot be read on blue. The box is built here because
+        // $OUTPUT->notification() cleans its message and drops the button.
+        $button = $OUTPUT->render(new \single_button(
+            new \moodle_url('/mod/videoassessment/aifeedback.php', ['id' => $this->cm->id]),
+            self::str('aifb_policypending_button'),
+            'get',
+            \single_button::BUTTON_PRIMARY
+        ));
+        return \html_writer::div(
+            \html_writer::div(self::str('aifb_policypending')) . \html_writer::div($button, 'mt-2'),
+            'alert alert-warning va-aifb-policypending'
+        );
     }
 
     /**
@@ -468,6 +540,21 @@ class va {
             $mobilevideofile = $_FILES['mobilevideo'];
         }
 
+        // 2026-07 request #2: once the learner's video has been assessed
+        // it can no longer be replaced or re-linked. Checked before the
+        // form runs so a page opened earlier cannot slip a new video in.
+        $targetuser = $this->is_teacher() ? optional_param('user', 0, PARAM_INT) : (int)$USER->id;
+        $targettiming = optional_param('timing', '', PARAM_ALPHA) ?: 'before';
+        if ($targetuser && $this->has_started_assessment($targetuser, $targettiming)) {
+            $o .= $OUTPUT->notification(
+                self::str($this->is_teacher() ? 'videolockedteacher' : 'videolocked'),
+                \core\output\notification::NOTIFY_ERROR,
+                false
+            );
+            $o .= $OUTPUT->continue_button($this->viewurl);
+            return $o;
+        }
+
         $form = new form\video_upload(null, (object) ['va' => $this]);
 
         if ($data = $form->get_data()) {
@@ -497,7 +584,10 @@ class va {
                     // <img>, which is what an empty URL produced before).
                     $host = parse_url($url, PHP_URL_HOST) ?: 'external';
                     $ytinfo = [
-                        'title' => ucfirst($embed['provider']) . ' video (' . $host . ')',
+                        'title' => self::str('videoembedtitle', (object)[
+                            'provider' => ucfirst($embed['provider']),
+                            'host' => $host,
+                        ]),
                         'thumbnail_url' => (string) video_embed::thumbnail_url($url),
                     ];
                 } else {
@@ -562,7 +652,7 @@ class va {
                     // Item #3: convert in the background so this POST
                     // (and the learner's "uploading…" overlay) is not
                     // held open for the whole FFmpeg run.
-                    $upload->dispatch_async_convert($tempname);
+                    $upload->queue_conversion($tempname);
                     $action = "";
                     if ($this->is_teacher()) {
                         if (empty($data->user) || empty($data->timing)) {
@@ -584,28 +674,54 @@ class va {
                     die;
                 } else {
                     if (!empty($data->mobile)) {
-                        if ($mobilevideofile === null) {
-                            throw new \moodle_exception('erroruploadvideo', self::VA);
-                        }
-                        $upload->create_temp_dirs();
-                        $tmpname = $upload->get_temp_name($mobilevideofile['name']);
-                        $tmppath = $upload->get_tempdir() . '/upload/' . $tmpname;
-                        if (!move_uploaded_file($mobilevideofile['tmp_name'], $tmppath)) {
-                            throw new \moodle_exception('invaliduploadedfile', self::VA);
+                        // Phones send the file in pieces to upload_chunk.php
+                        // first (mobile_upload.js), then submit the form with
+                        // the upload's id instead of the file.
+                        $chunkid = optional_param('chunkupload', '', PARAM_ALPHANUM);
+                        $chunked = null;
+                        if ($chunkid !== '') {
+                            $chunked = chunked_upload::for_user($this->cm, $this->course, $USER, $chunkid);
+                            // A submission sent again while the first is still
+                            // saving waits for it, then returns its answer.
+                            $chunked->lock_for_saving();
+                            if (($response = $chunked->done_response()) !== null) {
+                                $chunked->release();
+                                echo $response;
+                                die;
+                            }
+                            $originalname = required_param('chunkname', PARAM_FILE);
+                            $tmpname = $chunked->finish(required_param('chunktotal', PARAM_INT), $originalname, $upload);
+                        } else {
+                            if ($mobilevideofile === null) {
+                                throw new \moodle_exception('erroruploadvideo', self::VA);
+                            }
+                            $originalname = $mobilevideofile['name'];
+                            $upload->create_temp_dirs();
+                            $tmpname = $upload->get_temp_name($originalname);
+                            $tmppath = $upload->get_tempdir() . '/upload/' . $tmpname;
+                            if (!move_uploaded_file($mobilevideofile['tmp_name'], $tmppath)) {
+                                throw new \moodle_exception('invaliduploadedfile', self::VA);
+                            }
                         }
 
-                        $videoid = $upload->video_data_add($tmpname, $mobilevideofile['name']);
+                        $videoid = $upload->video_data_add($tmpname, $originalname);
 
                         // Item #3: background conversion (see above).
-                        $upload->dispatch_async_convert($tmpname);
+                        $upload->queue_conversion($tmpname);
+                        // The piece-by-piece upload always gets JSON, so that
+                        // the browser can tell a saved video from an error page.
                         $action = "";
                         if ($this->is_teacher()) {
                             if (empty($data->user) || empty($data->timing)) {
                                 $action = 'videos';
-                                $this->view_redirect('videos');
+                                if (!$chunked) {
+                                    $this->view_redirect('videos');
+                                }
                             } else {
                                 $this->associate_video($data->user, $data->timing, $videoid);
-                                $this->view_redirect();
+                                if (!$chunked) {
+                                    $this->view_redirect();
+                                }
                             }
                         } else {
                             if (empty($data->timing) || !in_array($data->timing, ['before', 'after'])) {
@@ -614,9 +730,13 @@ class va {
                             $this->associate_video($USER->id, $data->timing, $videoid);
                             $this->emailtostudent($this->cm->instance, $data->timing);
                         }
-                        echo json_encode([
+                        $response = json_encode([
                             'action' => $action,
                         ]);
+                        if ($chunked) {
+                            $chunked->mark_done($response);
+                        }
+                        echo $response;
                         die;
                     } else {
                         $files = $fs->get_area_files(\context_user::instance($USER->id)->id, 'user', 'draft', $data->video);
@@ -633,7 +753,7 @@ class va {
                             $videoid = $upload->video_data_add($tmpname, $file->get_filename());
 
                             // Item #3: background conversion (see above).
-                            $upload->dispatch_async_convert($tmpname);
+                            $upload->queue_conversion($tmpname);
 
                             if ($this->is_teacher()) {
                                 if (empty($data->user) || empty($data->timing)) {
@@ -655,20 +775,14 @@ class va {
                 }
             }
         }
-        // Item #3: if this user's previous upload is still converting
-        // in the background, say so above the form — otherwise the
+        // Item #3: if the previous upload is still converting in the
+        // background, or failed to, say so above the form — otherwise the
         // page looks like the earlier upload never happened.
         if (!$this->is_teacher()) {
-            foreach (['before', 'after'] as $timing) {
-                if ($this->has_converting_video($USER->id, $timing)) {
-                    $o .= $OUTPUT->notification(
-                        self::str('videoconverting'),
-                        \core\output\notification::NOTIFY_INFO,
-                        false
-                    );
-                    break;
-                }
-            }
+            $o .= $this->conversion_notification((int)$USER->id, ['before', 'after']);
+            $o .= $this->ai_policy_notice();
+        } else if ($targetuser) {
+            $o .= $this->conversion_notification($targetuser, [$targettiming]);
         }
         ob_start();
         $form->display();
@@ -782,7 +896,7 @@ class va {
         ];
         $headers = [
             util::get_fullname_label(),
-            self::str('peers'),
+            self::str('peerassessors'),
         ];
         $table->define_columns($columns);
         $table->define_headers($headers);
@@ -805,7 +919,7 @@ class va {
             foreach ($peers as $peer) {
                 $this->viewurl->params(['action' => 'peerdel', 'userid' => $user->id, 'peerid' => $peer, 'sesskey' => sesskey()]);
                 // Look up peer name from allusers (includes teachers).
-                $peername = isset($allusers[$peer]) ? fullname($allusers[$peer]) : 'User ' . $peer;
+                $peername = isset($allusers[$peer]) ? fullname($allusers[$peer]) : get_string('user') . ' ' . $peer;
                 @$peernames[] = $peername . ' ' . $OUTPUT->action_icon($this->viewurl, $delicon);
             }
             \core_collator::asort($peernames);
@@ -833,7 +947,7 @@ class va {
 
         $o .= \html_writer::start_tag('div', ['class' => 'center-btn']) . $this->output->action_link(
             new \moodle_url("/course/modedit.php", ['update' => $this->cm->id, 'return' => 1]),
-            'save and return to settings',
+            self::str('saveandreturntosettings'),
             null,
             ['class' => 'btn btn-primary']
         ) . \html_writer::end_tag('div');
@@ -1218,10 +1332,32 @@ class va {
 
         $DB->delete_records('videoassessment_videos', ['id' => $videoid]);
         $DB->delete_records('videoassessment_video_assocs', ['videoid' => $videoid]);
+        aifeedback\attempt_manager::delete_video_attempts($this->instance, $this->context->id, $videoid);
 
         $this->view_redirect(
             'videos',
             ['filter' => optional_param('filter', 'unassociated', PARAM_ALPHA)]
+        );
+    }
+
+    /**
+     * Handle the teacher's "Delete video / link and assessments" button.
+     *
+     * @return void
+     */
+    private function view_reset_submission(): void {
+        global $DB;
+
+        $this->teacher_only();
+        $user = $DB->get_record('user', ['id' => required_param('userid', PARAM_INT)], '*', MUST_EXIST);
+
+        $this->reset_submission((int)$user->id);
+
+        redirect(
+            $this->viewurl,
+            self::str('resetsubmissiondone', fullname($user)),
+            null,
+            \core\output\notification::NOTIFY_SUCCESS
         );
     }
 
@@ -1234,14 +1370,37 @@ class va {
      * @return void
      */
     public function delete_one_video_by_id() {
-        global $DB;
+        global $DB, $USER;
         $videoid = required_param('videoid', PARAM_INT);
+
+        if (!$DB->record_exists('videoassessment_videos', ['id' => $videoid, 'videoassessment' => $this->instance])) {
+            throw new \moodle_exception('invaliddata');
+        }
+        $assocs = $DB->get_records('videoassessment_video_assocs', [
+            'videoassessment' => $this->instance,
+            'videoid' => $videoid,
+        ]);
+        $owners = array_map(fn($assoc) => (int)$assoc->associationid, $assocs);
+        if (!$this->is_teacher() && !in_array((int)$USER->id, $owners, true)) {
+            throw new \moodle_exception('nopermissions', 'error', '', get_string('delete'));
+        }
+        // 2026-07 request #2: an assessed video stays until the teacher resets it.
+        foreach ($assocs as $assoc) {
+            if ($this->has_started_assessment((int)$assoc->associationid, $assoc->timing)) {
+                throw new \moodle_exception(
+                    $this->is_teacher() ? 'videolockedteacher' : 'videolocked',
+                    self::VA,
+                    $this->viewurl
+                );
+            }
+        }
 
         $video = video::from_id($this->context, $videoid);
         $video->delete_file();
 
         $DB->delete_records('videoassessment_videos', ['id' => $videoid]);
         $DB->delete_records('videoassessment_video_assocs', ['videoid' => $videoid]);
+        aifeedback\attempt_manager::delete_video_attempts($this->instance, $this->context->id, $videoid);
 
         $this->view_redirect();
     }
@@ -1260,6 +1419,7 @@ class va {
 
         $DB->delete_records('videoassessment_videos', ['id' => $videoid]);
         $DB->delete_records('videoassessment_video_assocs', ['videoid' => $videoid]);
+        aifeedback\attempt_manager::delete_video_attempts($this->instance, $this->context->id, $videoid);
     }
 
     /**
@@ -1318,6 +1478,32 @@ class va {
     }
 
     /**
+     * Identify the videos currently associated with a learner.
+     *
+     * The assess form carries this value so a submission can be matched
+     * against the video the assessor was shown (2026-07 request #2).
+     * Uses the association rather than the file, so a background
+     * conversion finishing in the meantime does not change it.
+     *
+     * @param int $userid The learner.
+     * @return string e.g. "12-0" (before-video id, after-video id; 0 = none).
+     */
+    public function get_video_signature(int $userid): string {
+        global $DB;
+
+        $ids = [];
+        foreach (['before', 'after'] as $timing) {
+            $assocs = $DB->get_records('videoassessment_video_assocs', [
+                'videoassessment' => $this->instance,
+                'timing' => $timing,
+                'associationid' => $userid,
+            ], 'id');
+            $ids[] = $assocs ? (int)reset($assocs)->videoid : 0;
+        }
+        return implode('-', $ids);
+    }
+
+    /**
      * Detect an associated video whose FFmpeg conversion has not
      * finished yet.
      *
@@ -1350,6 +1536,58 @@ class va {
         }
         $video = new video($this->context, $data);
         return !$video->ready;
+    }
+
+    /**
+     * What is happening to a learner's uploaded video that is not ready yet.
+     *
+     * @param int $userid The learner.
+     * @param string $timing The timing key.
+     * @return string {@see self::CONVERSION_CONVERTING}, {@see self::CONVERSION_FAILED}, or '' if no video is waiting.
+     */
+    public function video_conversion_status(int $userid, string $timing): string {
+        global $CFG, $DB;
+
+        if (!$this->has_converting_video($userid, $timing)) {
+            return '';
+        }
+        require_once($CFG->dirroot . '/mod/videoassessment/bulkupload/lib.php');
+        $videoid = $DB->get_field('videoassessment_video_assocs', 'videoid', [
+            'videoassessment' => $this->instance,
+            'timing' => $timing,
+            'associationid' => $userid,
+        ], IGNORE_MULTIPLE);
+        $video = $DB->get_record('videoassessment_videos', ['id' => $videoid], '*', MUST_EXIST);
+        return \videoassessment_bulkupload::conversion_failed((int)$this->cm->id, $video)
+            ? self::CONVERSION_FAILED : self::CONVERSION_CONVERTING;
+    }
+
+    /**
+     * Notice about an uploaded video that is converting or could not be converted.
+     *
+     * @param int $userid The learner.
+     * @param string[] $timings The timing keys to check.
+     * @return string Notification HTML, or '' if there is nothing to say.
+     */
+    public function conversion_notification(int $userid, array $timings): string {
+        global $OUTPUT;
+
+        $statuses = array_map(fn($timing) => $this->video_conversion_status($userid, $timing), $timings);
+        if (in_array(self::CONVERSION_FAILED, $statuses, true)) {
+            return $OUTPUT->notification(
+                self::str('videoconversionfailed'),
+                \core\output\notification::NOTIFY_ERROR,
+                false
+            );
+        }
+        if (in_array(self::CONVERSION_CONVERTING, $statuses, true)) {
+            return $OUTPUT->notification(
+                self::str('videoconverting'),
+                \core\output\notification::NOTIFY_INFO,
+                false
+            );
+        }
+        return '';
     }
 
     /**
@@ -1410,7 +1648,7 @@ class va {
      * @return void
      */
     private function associate_video($userid, $timing, $videoid, $associationtype = 1) {
-        global $DB;
+        global $DB, $USER;
 
         $this->disassociate_video($userid, $timing);
         $DB->insert_record('videoassessment_video_assocs', [
@@ -1419,8 +1657,10 @@ class va {
             'associationtype' => $associationtype,
             'timing' => $timing,
             'associationid' => $userid,
+            'teacherupload' => (int)$userid !== (int)$USER->id && $this->is_teacher() ? 1 : 0,
             'timemodified' => time(),
         ]);
+        aifeedback\attempt_manager::queue_video($this->va, (int)$videoid, (int)$userid);
     }
 
     /**
@@ -1586,11 +1826,16 @@ class va {
         ];
         if (!empty($cond['associationid']) && !empty($cond['timing'])) {
             if ($id = $DB->get_field('videoassessment_video_assocs', 'id', $cond)) {
-                $DB->set_field('videoassessment_video_assocs', 'videoid', $videoid, ['id' => $id]);
+                $DB->update_record('videoassessment_video_assocs', (object) [
+                    'id' => $id,
+                    'videoid' => $videoid,
+                    'teacherupload' => 1,
+                ]);
             } else {
-                $record = $cond + ['videoid' => $videoid];
+                $record = $cond + ['videoid' => $videoid, 'teacherupload' => 1];
                 $DB->insert_record('videoassessment_video_assocs', (object) $record);
             }
+            aifeedback\attempt_manager::queue_video($this->va, (int)$videoid, (int)$cond['associationid']);
         }
         $this->view_redirect(
             'videos',
@@ -1644,6 +1889,7 @@ class va {
             'videoid' => $data->videoid,
             'associationtype' => 1,
             'timing' => $data->timing,
+            'teacherupload' => 1,
         ];
         $ids = json_decode($data->assocdata);
         foreach ($ids as $item) {
@@ -1657,6 +1903,7 @@ class va {
             if ($item[1]) {
                 if (!$DB->record_exists('videoassessment_video_assocs', $cond)) {
                     $DB->insert_record('videoassessment_video_assocs', $assoc);
+                    aifeedback\attempt_manager::queue_video($this->va, (int)$data->videoid, (int)$assoc->associationid);
                 }
             } else {
                 $DB->delete_records('videoassessment_video_assocs', $cond);
@@ -1681,6 +1928,17 @@ class va {
         if ($this->cm->showdescription == 1) {
             $o .= $this->va->intro;
         }
+        // AI speech feedback (audio only): its own page, linked from the top.
+        if (!empty($this->va->aifeedback)) {
+            $o .= \html_writer::div(
+                \html_writer::link(
+                    new \moodle_url('/mod/videoassessment/aifeedback.php', ['id' => $this->cm->id]),
+                    self::str($this->is_teacher() ? 'aifb_openteacher' : 'aifb_open'),
+                    ['class' => 'btn ' . ($this->is_teacher() ? 'btn-secondary' : 'btn-primary')]
+                ),
+                'va-aifb-entry mb-3'
+            );
+        }
         $time = time();
         $gradetable = new grade_table($this);
         if ($this->is_teacher()) {
@@ -1698,18 +1956,10 @@ class va {
             $o .= $gradetable->print_teacher_grade_table();
         } else {
             // Item #3: conversions run in the background now, so tell
-            // the learner their fresh upload is being processed rather
-            // than letting the page look as if nothing was uploaded.
-            foreach (['before', 'after'] as $timing) {
-                if ($this->has_converting_video($USER->id, $timing)) {
-                    $o .= $OUTPUT->notification(
-                        self::str('videoconverting'),
-                        \core\output\notification::NOTIFY_INFO,
-                        false
-                    );
-                    break;
-                }
-            }
+            // the learner their fresh upload is being processed, or could
+            // not be, rather than letting the page look as if nothing was uploaded.
+            $o .= $this->conversion_notification((int)$USER->id, ['before', 'after']);
+            $o .= $this->ai_policy_notice();
             $trainingpassed = $DB->get_field('videoassessment_aggregation', 'passtraining', [
                 'videoassessment' => $this->va->id,
                 'userid' => $USER->id,
@@ -1760,6 +2010,54 @@ class va {
         $o .= $this->output->render_mod_videoassessment_info_status($this->va);
 
         return $o;
+    }
+
+    /**
+     * Refuse assess requests that must not reach the assessment form.
+     *
+     * - 2026-07 request #3: with a Self weighting of 0% there is no
+     *   self-assessment screen, not even through a direct URL.
+     * - 2026-07 request #2: if the learner replaced or removed the video
+     *   while the form was open, the posted assessment would describe a
+     *   video that is no longer there, so it is dropped and the assessor
+     *   is sent back to assess the current video.
+     *
+     * @return void
+     */
+    private function guard_assess_request(): void {
+        $userid = optional_param('userid', 0, PARAM_INT);
+        $gradertype = optional_param('gradertype', '', PARAM_ALPHA);
+        if ($gradertype != 'class' && $gradertype != 'training') {
+            $gradertype = $this->get_grader_type($userid);
+        }
+
+        if ($gradertype == 'self' && !$this->is_self_assessment_enabled()) {
+            redirect(
+                $this->viewurl,
+                self::str('selfassessmentdisabled'),
+                null,
+                \core\output\notification::NOTIFY_INFO
+            );
+        }
+
+        $postedvideos = optional_param('assessedvideos', null, PARAM_ALPHANUMEXT);
+        if (
+            $gradertype != 'training'
+            && $postedvideos !== null
+            && optional_param('cancel', null, PARAM_RAW) === null
+            && $postedvideos !== $this->get_video_signature($userid)
+        ) {
+            $params = ['action' => 'assess', 'userid' => $userid];
+            if ($gradertype == 'class') {
+                $params['gradertype'] = 'class';
+            }
+            redirect(
+                new \moodle_url($this->viewurl, $params),
+                self::str('videochangedduringassessment'),
+                null,
+                \core\output\notification::NOTIFY_WARNING
+            );
+        }
     }
 
     /**
@@ -1991,6 +2289,7 @@ class va {
             'gradingdisabled' => false,
             'gradertype' => $gradertype,
             'rubricspassed' => $rubricspassed,
+            'assessedvideos' => $this->get_video_signature((int)$user->id),
         ];
 
         $gradingareas = ['before' . $gradertype];
@@ -2270,6 +2569,10 @@ class va {
                     );
                     $templatearray = [
                         "[[student name]]" => $user->firstname . ' ' . $user->lastname,
+                        "[[assignment name]]" => $videoassessment->name,
+                        "[[current date]]" => date("Y-m-d H:i:s"),
+                        "[[link to student page to view assessment]]" => $url->out(false),
+                        // The old names, for templates in backups made before the rename.
                         "[[insert assignment name]]" => $videoassessment->name,
                         "[[insert current date]]" => date("Y-m-d H:i:s"),
                         "[[insert link to student page to view assessment]]" => $url->out(false),
@@ -2559,6 +2862,21 @@ class va {
     }
 
     /**
+     * A learner may read only their own report; teachers may read any.
+     *
+     * @param int $userid The learner whose report is requested.
+     * @return void
+     * @throws \moodle_exception When a learner asks for someone else's report.
+     */
+    private function require_report_access(int $userid): void {
+        global $USER;
+
+        if (!$this->is_teacher() && $userid != $USER->id) {
+            throw new \moodle_exception('nopermissions', 'error', '', self::str('seereport'));
+        }
+    }
+
+    /**
      * Render the per-user assessment report view.
      *
      * Displays associated videos, grades, and rubric details for a user.
@@ -2566,7 +2884,7 @@ class va {
      * @return string Rendered HTML for the report view
      */
     private function view_report() {
-        global $PAGE, $OUTPUT, $DB;
+        global $PAGE, $OUTPUT, $DB, $USER;
 
         $PAGE->requires->js_call_amd('mod_videoassessment/module', 'reportCombineRubrics');
 
@@ -2574,13 +2892,18 @@ class va {
 
         $userid = optional_param('userid', 0, PARAM_INT);
 
+        $this->require_report_access($userid);
+        $islearner = !$this->is_teacher();
+
         $rubric = new rubric($this);
 
         $gradingstatus = $this->get_grading_status($userid);
         $usergrades = $this->get_aggregated_grades($userid);
+        // Delayed Teacher Grade: keep the teacher's ratings, comments and
+        // the total from the learner until they have self-assessed.
         $hideteacher = (object) [
-            'before' => $usergrades->gradebeforeself == -1 && $this->va->delayedteachergrade && !$this->is_teacher(),
-            'after' => $usergrades->gradeafterself == -1 && $this->va->delayedteachergrade && !$this->is_teacher(),
+            'before' => $islearner && $this->is_teacher_grade_hidden_from_learner($usergrades, 'before'),
+            'after' => $islearner && $this->is_teacher_grade_hidden_from_learner($usergrades, 'after'),
         ];
 
         $o .= \html_writer::start_tag('div', ['class' => 'report-rubrics']);
@@ -2646,6 +2969,9 @@ class va {
                             }
                         }
 
+                        if ($gradertype == 'teacher' && $hideteacher->$timing) {
+                            continue;
+                        }
                         $timinggrades[] = \html_writer::tag('span', (int) $displaygrade, ['class' => 'rubrictext-' . $gradertype]);
                     }
                 }
@@ -2653,14 +2979,13 @@ class va {
             }
 
             // Adtis.
-            $o .= $OUTPUT->heading("General Comments");
+            $o .= $OUTPUT->heading(self::str('generalcomments'));
             $o .= \html_writer::start_tag('div', ['class' => 'card  card-body']);
             foreach ($this->gradertypes as $gradertype) {
                 if (
                     $gradertype == 'training'
                     || $gradertype == 'class'
-                    || ($this->va->class && $gradertype == 'class'
-                    && !has_capability('mod/videoassessment:grade', $this->context))
+                    || ($gradertype == 'teacher' && $hideteacher->$timing)
                 ) {
                     continue;
                 }
@@ -2728,11 +3053,11 @@ class va {
                     }
 
                     if ($gradertype == "peer") {
-                        $lable = '<span class="blue box">Peer</span>';
+                        $lable = '<span class="blue box">' . self::str('peer') . '</span>';
                     } else if ($gradertype == "teacher") {
-                        $lable = '<span class="green box">Teacher</span>';
+                        $lable = '<span class="green box">' . self::str('teacher') . '</span>';
                     } else if ($gradertype == "self") {
-                        $lable = '<span class="red box">Self</span>';
+                        $lable = '<span class="red box">' . self::str('self') . '</span>';
                     }
 
                     $o .= $OUTPUT->heading($lable . $comment);
@@ -2747,45 +3072,29 @@ class va {
                 . \html_writer::end_tag('div');
 
             if ($timinggrades || $rubrictextclass > 0) {
-                $totalscore = ' ='
-                    . \html_writer::start_tag('div', ['class' => 'comment-grade'])
-                    . '<span class="comment-score-text">'
-                    . self::str('totalscore')
-                    . '</span><span class="comment-score">'
-                    . (int) $usergrades->{'grade' . $timing}
-                    . '</span>'
-                    . \html_writer::end_tag('div');
-                $selffairnessbonus = '<span  class="fairness">+</span> '
-                    . \html_writer::start_tag('div', ['class' => 'comment-grade fairness'])
-                    . '<span class="comment-score-text" >'
-                    . '+' . self::str('selffairnessbonus')
-                    . '</span><span class="comment-score">'
-                    . (int) $usergrades->selffairnessbonus
-                    . '</span>'
-                    . \html_writer::end_tag('div');
-                $fairnessbonus = '<span  class="fairness">+</span> '
-                    . \html_writer::start_tag('div', ['class' => 'comment-grade fairness'])
-                    . '<span class="comment-score-text" >'
-                    . '+' . self::str('peerfairnessbonus')
-                    . '</span><span class="comment-score">'
-                    . (int) $usergrades->fairnessbonus
-                    . '</span>'
-                    . \html_writer::end_tag('div');
-                $finalscore = ' = '
-                    . \html_writer::start_tag('div', ['class' => 'comment-grade'])
-                    . '<span class="comment-score-text">'
-                    . self::str('finalscore')
-                    . '</span><span class="comment-score">'
-                    . (int) $usergrades->finalscore . '</span>'
-                    . \html_writer::end_tag('div');
                 $finalgradetext = get_string('grade', 'videoassessment') . ': '
-                    . implode(', ', $timinggrades)
-                    . $totalscore . $selffairnessbonus . $fairnessbonus . $finalscore;
+                    . implode(', ', $timinggrades);
+                // Learners see the total under the same rule as the scores table.
+                if (!$islearner || $this->is_total_visible($usergrades, $timing)) {
+                    $finalgradetext .= $this->render_total_score($usergrades, $timing);
+                }
                 $o .= $OUTPUT->container($finalgradetext, 'finalgrade');
             }
         }
         $o .= \html_writer::end_tag('div');
         $PAGE->requires->js_call_amd('mod_videoassessment/videoassessment', 'mobileshowallcomment', []);
+
+        // 2026-07 request #1: the learner has now read their report.
+        if ($userid == $USER->id) {
+            report_tracker::mark_viewed((int)$this->instance, (int)$userid);
+        }
+        event\report_viewed::create([
+            'context' => $this->context,
+            'objectid' => $this->instance,
+            'relateduserid' => $userid,
+            'other' => ['videoassessmentid' => $this->instance],
+        ])->trigger();
+
         return $o;
     }
 
@@ -3133,6 +3442,203 @@ class va {
     }
 
     /**
+     * Whether learners assess their own video in this activity.
+     *
+     * 2026-07 request #3: with a Self weighting of 0% a self-assessment
+     * adds nothing to the total, so the self-assessment screen and its
+     * "First assess" button are switched off.
+     *
+     * @return bool
+     */
+    public function is_self_assessment_enabled(): bool {
+        return (int)$this->va->ratingself > 0;
+    }
+
+    /**
+     * The total for the report and the print page.
+     *
+     * The bonuses and the final score appear only when a fairness bonus is in
+     * use. Without one the final score is never calculated, so showing it would
+     * read "90 + 0 + 0 = 0".
+     *
+     * @param \stdClass $agg Aggregated grades of the learner (see get_aggregated_grades()).
+     * @param string $timing 'before' or 'after'.
+     * @return string HTML
+     */
+    public function render_total_score(\stdClass $agg, string $timing = 'before'): string {
+        $part = function (string $label, $score, string $class = 'comment-grade'): string {
+            return \html_writer::start_tag('div', ['class' => $class])
+                . '<span class="comment-score-text">' . $label . '</span>'
+                . '<span class="comment-score">' . (int) $score . '</span>'
+                . \html_writer::end_tag('div');
+        };
+        $plus = '<span class="fairness">+</span> ';
+
+        $o = ' =' . $part(self::str('totalscore'), $agg->{'grade' . $timing});
+        if (!empty($this->va->selffairnessbonus)) {
+            $o .= $plus . $part('+' . self::str('selffairnessbonus'), $agg->selffairnessbonus, 'comment-grade fairness');
+        }
+        if (!empty($this->va->fairnessbonus)) {
+            $o .= $plus . $part('+' . self::str('peerfairnessbonus'), $agg->fairnessbonus, 'comment-grade fairness');
+        }
+        if (!empty($this->va->selffairnessbonus) || !empty($this->va->fairnessbonus)) {
+            $o .= ' = ' . $part(self::str('finalscore'), $agg->finalscore);
+        }
+        return $o;
+    }
+
+    /**
+     * Whether "Delayed Teacher Grade" currently hides the teacher's
+     * assessment from the learner who owns the video.
+     *
+     * The delay stops a learner from seeing the teacher's score before
+     * self-assessing. With a Self weighting of 0% there is no
+     * self-assessment to wait for, so the learner sees the teacher's
+     * assessment straight away (2026-07 request #4).
+     *
+     * @param \stdClass $agg Aggregated grades of the learner (see get_aggregated_grades()).
+     * @param string $timing 'before' or 'after'.
+     * @return bool
+     */
+    public function is_teacher_grade_hidden_from_learner(\stdClass $agg, string $timing = 'before'): bool {
+        return !empty($this->va->delayedteachergrade)
+            && $this->is_self_assessment_enabled()
+            && (int)($agg->{'grade' . $timing . 'self'} ?? -1) == -1;
+    }
+
+    /**
+     * Whether the total score may be shown to the teacher and the learner.
+     *
+     * With self-assessment in use the total stays hidden until the
+     * learner has self-assessed (the long-standing behaviour). With a
+     * Self weighting of 0% that rule hid the total forever, so the
+     * total appears once the teacher has assessed instead, or, when the
+     * teacher weighting is 0% as well, once any assessment exists
+     * (2026-07 request #4). Peer assessors never see another learner's
+     * total.
+     *
+     * @param \stdClass $agg Aggregated grades of the learner (see get_aggregated_grades()).
+     * @param string $timing 'before' or 'after'.
+     * @return bool
+     */
+    public function is_total_visible(\stdClass $agg, string $timing = 'before'): bool {
+        if ($this->is_self_assessment_enabled()) {
+            return (int)($agg->{'grade' . $timing . 'self'} ?? -1) != -1;
+        }
+        if ((int)$this->va->ratingteacher > 0) {
+            return (int)($agg->{'grade' . $timing . 'teacher'} ?? -1) != -1;
+        }
+        foreach (['peer', 'class'] as $gradertype) {
+            if ((int)($agg->{'grade' . $timing . $gradertype} ?? -1) != -1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether anyone has saved an assessment of the learner's video.
+     *
+     * 2026-07 request #2: once a self, peer, teacher or class assessment
+     * has been saved, the video must stay the one the feedback refers
+     * to, so it can no longer be deleted, replaced or re-linked. Only
+     * the teacher's "Delete video / link and assessments" reset
+     * (reset_submission()) unlocks it again. Training pre-test grades
+     * concern the training video and do not count.
+     *
+     * @param int $userid The learner who owns the video.
+     * @param string $timing 'before' or 'after'.
+     * @return bool
+     */
+    public function has_started_assessment(int $userid, string $timing = 'before'): bool {
+        global $DB;
+
+        $areas = [];
+        foreach (self::LOCKING_GRADER_TYPES as $gradertype) {
+            $areas[] = $timing . $gradertype;
+        }
+        [$insql, $params] = $DB->get_in_or_equal($areas, SQL_PARAMS_NAMED);
+        $params += ['va' => $this->instance, 'va2' => $this->instance, 'userid' => $userid];
+
+        return $DB->record_exists_sql(
+            "SELECT g.id
+               FROM {videoassessment_grades} g
+               JOIN {videoassessment_grade_items} gi ON gi.id = g.gradeitem
+              WHERE g.videoassessment = :va
+                AND gi.videoassessment = :va2
+                AND gi.gradeduser = :userid
+                AND gi.type $insql",
+            $params
+        );
+    }
+
+    /**
+     * Delete a learner's video / link and every assessment of it.
+     *
+     * 2026-07 request #2: for the rare case where an assessed video
+     * must be changed. The learner goes back to the "nothing submitted"
+     * state and can upload again. A video that is also associated with
+     * other learners keeps its file; only this learner's association
+     * is removed.
+     *
+     * @param int $userid The learner whose submission is reset.
+     * @return void
+     */
+    public function reset_submission(int $userid): void {
+        global $DB;
+
+        $transaction = $DB->start_delegated_transaction();
+
+        $assocs = $DB->get_records('videoassessment_video_assocs', [
+            'videoassessment' => $this->instance,
+            'associationid' => $userid,
+        ]);
+        foreach ($assocs as $assoc) {
+            $DB->delete_records('videoassessment_video_assocs', ['id' => $assoc->id]);
+            aifeedback\attempt_manager::delete_video_attempts($this->instance, $this->context->id, $assoc->videoid, $userid);
+            if (
+                !$DB->record_exists('videoassessment_video_assocs', ['videoid' => $assoc->videoid])
+                && $DB->record_exists('videoassessment_videos', ['id' => $assoc->videoid])
+            ) {
+                $this->delete_one_video($assoc->videoid);
+            }
+        }
+
+        $areas = [];
+        foreach (['before', 'after'] as $timing) {
+            foreach (self::LOCKING_GRADER_TYPES as $gradertype) {
+                $areas[] = $timing . $gradertype;
+            }
+        }
+        [$insql, $params] = $DB->get_in_or_equal($areas, SQL_PARAMS_NAMED);
+        $params += ['va' => $this->instance, 'userid' => $userid];
+        $itemids = $DB->get_fieldset_select(
+            'videoassessment_grade_items',
+            'id',
+            "videoassessment = :va AND gradeduser = :userid AND type $insql",
+            $params
+        );
+        if ($itemids) {
+            $fs = get_file_storage();
+            [$iteminsql, $itemparams] = $DB->get_in_or_equal($itemids);
+            $gradeids = $DB->get_fieldset_select('videoassessment_grades', 'id', "gradeitem $iteminsql", $itemparams);
+            foreach ($gradeids as $gradeid) {
+                $fs->delete_area_files($this->context->id, 'mod_videoassessment', 'submissioncomment', $gradeid);
+            }
+            // The rubric fillings live in core grading, keyed by our grade item ids.
+            \core_grading\privacy\provider::delete_data_for_instances($this->context, $itemids);
+            $DB->delete_records_list('videoassessment_grades', 'gradeitem', $itemids);
+            $DB->delete_records_list('videoassessment_grade_items', 'id', $itemids);
+        }
+
+        $DB->delete_records('videoassessment_aggregation', ['videoassessment' => $this->instance, 'userid' => $userid]);
+        $this->update_grade_item(['userid' => $userid, 'rawgrade' => null]);
+        report_tracker::reset((int)$this->instance, $userid);
+
+        $transaction->allow_commit();
+    }
+
+    /**
      * Aggregate grades for a user across grading areas and store results.
      *
      * @param int $userid User id
@@ -3142,6 +3648,7 @@ class va {
         global $DB;
 
         $agg = $this->get_aggregated_grades($userid);
+        $previoustotal = (int) $agg->gradebefore;
 
         foreach ($this->timings as $timing) {
             foreach ($this->gradertypes as $gradingtype) {
@@ -3281,26 +3788,75 @@ class va {
                 ? 100 : ($agg->selffairnessbonus + $agg->fairnessbonus + $agg->gradebefore);
         }
 
-        if ($rawgrade > 0) {
+        if ($this->has_weighted_assessment($agg)) {
             $this->update_grade_item(
                 [
                     'userid' => $userid,
                     'rawgrade' => $rawgrade,
                 ]
             );
+            $this->sync_gradebook_visibility($userid, $agg);
 
             // Update completion state.
             $completion = new \completion_info($this->course);
             if (
-                $completion->is_enabled($this->cm) && $this->cm->completion == COMPLETION_TRACKING_AUTOMATIC
+                $rawgrade > 0 && $completion->is_enabled($this->cm) && $this->cm->completion == COMPLETION_TRACKING_AUTOMATIC
                 && ($rawgrade >= $va->gradepass_videoassessment)
             ) {
                 $completion->update_state($this->cm, COMPLETION_COMPLETE);
             }
+        } else if ($previoustotal > 0) {
+            // What the old total was made of no longer counts, so it must not stay in the gradebook.
+            $this->update_grade_item(['userid' => $userid, 'rawgrade' => null]);
         }
 
         $agg->timemodified = time();
         $DB->update_record('videoassessment_aggregation', $agg);
+    }
+
+    /**
+     * Whether the total has anything in it: an assessment in an area that carries weight.
+     *
+     * Without one the total is a calculated 0, not a grade of 0.
+     *
+     * @param \stdClass $agg Aggregated grades of the learner.
+     * @return bool
+     */
+    private function has_weighted_assessment(\stdClass $agg): bool {
+        foreach (['teacher', 'self', 'peer', 'class'] as $gradertype) {
+            if ((int) $this->va->{'rating' . $gradertype} > 0 && (int) $agg->{'gradebefore' . $gradertype} >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Hide from the learner, in Moodle's gradebook, a grade the activity still hides from them.
+     *
+     * The grade stays in the gradebook, so the teacher can see and export it. A hidden
+     * flag the teacher set on this one grade by hand is replaced, as the activity's own rule decides.
+     *
+     * @param int $userid The learner.
+     * @param \stdClass $agg Aggregated grades of the learner.
+     * @return void
+     */
+    private function sync_gradebook_visibility(int $userid, \stdClass $agg): void {
+        $item = \grade_item::fetch([
+            'itemtype' => 'mod',
+            'itemmodule' => 'videoassessment',
+            'iteminstance' => $this->instance,
+            'itemnumber' => 0,
+            'courseid' => $this->course->id,
+        ]);
+        $grade = $item ? \grade_grade::fetch(['itemid' => $item->id, 'userid' => $userid]) : false;
+        if (!$grade) {
+            return;
+        }
+        $hidden = $this->is_teacher_grade_hidden_from_learner($agg) ? 1 : 0;
+        if ((int) $grade->hidden !== $hidden) {
+            $grade->set_hidden($hidden);
+        }
     }
 
     /**
@@ -3678,6 +4234,9 @@ class va {
      */
     private function download_xls_report() {
         global $CFG, $DB;
+
+        // The report holds every learner's scores and comments.
+        $this->teacher_only();
 
         $groupid = groups_get_activity_group($this->cm, true);
         $currentgroup = groups_get_group($groupid, 'name');

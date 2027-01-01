@@ -7,6 +7,399 @@ and (from this fork onwards) uses [Semantic Versioning](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Uploads from phones and the AI policy (release 1.3.0-beta8, build `2026121101`)
+
+#### Fixed
+- **Videos of 20 to 60 MB could not be uploaded from an iPhone.** On phones and
+  tablets the whole file went to the server in one request. When the screen locked,
+  the learner switched apps or the network changed, that request broke and the upload
+  started again from nothing; the page showed an empty box titled "undefined", or a
+  spinner that never stopped. The file now goes to `upload_chunk.php` in pieces of up
+  to 4 MB (smaller when PHP's upload limits are lower, and halved again if a web
+  server in front of Moodle refuses a request as too large). A piece that fails is sent
+  again after a short wait, or as soon as the page is shown again, and the upload goes
+  on from what the server already has. This works even after the page is reloaded and
+  the same file is chosen again. The page shows a progress bar with the
+  megabytes sent, asks the learner to keep it open, and asks the phone to keep the
+  screen on while it runs (iOS 16.4 and later). After many failures in a row it stops
+  and says that pressing *Upload* goes on from where it stopped. When every piece is
+  in, the form is submitted without the file; the server joins the pieces and saves
+  the video as before. A repeated submission returns the first answer instead of
+  saving a second video, and waits for it if the first is still being saved. The size limit is the one the upload form already had (site,
+  course and PHP). Pieces of an upload abandoned for a day are removed when the next
+  upload in the activity starts. Uploads from computers and recordings are unchanged.
+- **Learners were not told that AI feedback waits for the AI policy.** A submitted
+  video goes to the AI only after its learner accepts the site's AI usage policy, which
+  is shown on the AI feedback page. A learner who only uploads may never open that page,
+  so the upload got no feedback and nothing said why. The activity page and the upload
+  page now tell such a learner, with a button to the page where the policy can be read
+  and accepted. It is shown only when the activity sends submitted videos to the AI and
+  the site's AI is set up.
+
+#### Security
+- **Learners could download everyone's results.** The *Download results in Excel* link
+  is shown to teachers only, but its address worked for anyone who could open the
+  activity. It now requires the capability to grade (`mod/videoassessment:grade`).
+  PR #68 makes the same check in its rewritten report; keep that one when the two meet.
+
+### GitHub releases from `version.php`
+
+#### Added
+- **A push to `main` whose CI passes publishes a GitHub release.** The job
+  *Release from version.php* in `moodle-ci.yml` runs after every other job has
+  passed. It takes `$plugin->release` from `version.php`, tags the commit with
+  the version at its start (`1.3.0-beta6 (Build: 2026111000)` becomes the tag
+  `v1.3.0-beta6`) and uses the whole string as the release title. A version with
+  a suffix such as `-beta6` is marked as a pre-release. The notes link to this
+  changelog and list the merged pull requests. When that release already exists,
+  nothing is published, so a new release needs a new `$plugin->release`.
+- **The release carries a plugin ZIP that CI has installed.** The job *Package
+  the plugin ZIP* builds `mod_videoassessment-<version>.zip` with one folder,
+  `videoassessment`, as Moodle expects. Files marked `export-ignore` in
+  `.gitattributes` (`.github`, `.gitattributes`, `.gitignore`) are left out of it
+  and of GitHub's source archives. The jobs *Install the ZIP on
+  MOODLE_405_STABLE* and *MOODLE_503_STABLE* install it on a fresh site the way
+  *Site administration > Plugins > Install plugins > Install plugin from ZIP
+  file* does (`.github/scripts/zip_install_check.php`), run the upgrade, create an
+  activity and check the database schema. They run on pull requests too, and the
+  release waits for them.
+
+### Transcripts by email (release 1.3.0-beta6, build `2026111000`)
+
+#### Added
+- **Learners get the transcript of a submitted video by email.** When AI feedback
+  on a submitted video finishes, the learner gets a Moodle notification (new message
+  provider `aifeedback`, popup and email on by default) with the transcript first and
+  then the AI's comments, and a link to the AI feedback page. It is written in the
+  learner's language. The transcript is sent even when the AI could not comment on it.
+  Practice recordings send nothing, as their feedback appears on the page the learner
+  is on.
+
+#### Changed
+- **The AI no longer waits for the video's conversion.** The sound is taken from the
+  original upload while the conversion runs, so the transcript no longer waits for the
+  conversion, which takes about as long as the video. On the test site (cron every
+  minute, Moodle's default keep-alive) a 57-second video took 15 seconds from upload
+  to notification, with the conversion running alongside. A lock keeps
+  the task queued at upload and the one queued after the conversion from sending the
+  same video twice.
+- **Help texts describe submitted videos first.** *Give learners AI feedback on their
+  speech*, *Also send submitted videos for AI feedback automatically*, the practice
+  page's introduction and the note above the AI policy now say that learners submit
+  a video and get its transcript by email, rather than that they upload audio files.
+
+### Grading fixes (release 1.3.0-beta5, build `2026110204`)
+
+#### Fixed
+- **Report and print page.** With no fairness bonus in use they said "Total Score 90 +
+  Self Fairness Bonus 0 + Peer Fairness Bonus 0 = Final Score 0". The bonuses and the
+  final score now appear only for a bonus that is switched on. The print page also
+  left out the self fairness bonus; it now shows the same parts as the report.
+- **The gradebook kept an old grade when the total fell to 0.** It now follows the
+  total down to 0. A learner with no assessment that counts still gets no grade, and
+  a grade whose assessments have stopped counting is cleared.
+- **Delayed Teacher Grade did not apply to Moodle's gradebook.** The learner could read
+  the score there while the activity's pages hid it. The grade is now hidden from the
+  learner until they have self-assessed; the teacher still sees it in the grader
+  report. With Moodle's default settings the learner's course total shows "-" for that
+  time, because it contains a hidden grade. Changing the
+  setting applies to the grades already there, and the upgrade queues an ad-hoc task
+  (`regrade_activity`) per activity to apply this to existing grades at the next cron run.
+
+### AI feedback on submitted videos (release 1.3.0-beta4, build `2026110203`)
+
+#### Added
+- **Submitted videos get AI feedback automatically.** The new activity setting
+  *Also send submitted videos for AI feedback automatically* (`aifeedbackauto`,
+  on by default) sends a learner's submitted video through the same transcription
+  and AI as the practice page. This needs ffmpeg, like video conversion.
+  - Only the sound is sent: ffmpeg extracts it first, so the picture stays on the
+    site and the 25 MB limit applies to the audio, not to the video.
+  - It runs only for learners who have accepted the AI usage policy. Others get it
+    when they accept. The site setting *Count uploads by teachers as accepted* (off
+    by default) also sends a video a teacher submits for a learner who has not
+    accepted. Nothing is recorded as accepted on the learner's behalf, so they still
+    have to accept to use the practice page. The new column
+    `videoassessment_video_assocs.teacherupload` marks those videos.
+  - The teacher's overview counts them from the start, for example "2 (of which 1
+    being analysed by AI)", and shows videos waiting for the learner's acceptance.
+  - It runs once per video and learner, in an ad-hoc task, so feedback appears after
+    the site's next cron run. The new column
+    `videoassessment_aifb_attempts.videoid` links the attempt to the video.
+  - The attempt is labelled *From the submitted video* on the AI feedback page.
+  - External video links are not analysed. A restore sends nothing to the AI.
+  - A video with no readable sound leaves a failed attempt with a message.
+  - Deleting a video, or resetting a learner's submission, deletes the attempts made from it.
+
+#### Fixed
+- **Activity settings could not be saved behind a web application firewall.** The
+  placeholders of the default notification e-mails began with "[[insert", which
+  OWASP CRS rule 942360 takes for SQL, so saving the activity form answered 403. They
+  are now `[[assignment name]]`, `[[current date]]`,
+  `[[link to student page to view assessment]]` and `[[link to self-assessment page]]`.
+  The upgrade renames them in stored templates. The old names still work in mails.
+- **The page stayed on "Converting" after the video was ready.** The scores page
+  now reloads every 15 seconds while a video is converting, unless a dialogue is open
+  or the user is typing.
+- **Video conversion now runs in cron and needs it.** Conversion used to run in a
+  background web request (`bulkupload/async.php`, now removed), where a memory limit
+  such as LiteSpeed's 1 GB makes ffmpeg fail with "Error while opening encoder" even
+  with few threads. The new ad-hoc task `convert_uploaded_video` runs it for every
+  upload path. Videos appear after the site's next cron run, so run cron every
+  minute, as Moodle recommends. A failure is final and shown to the user.
+- **An unconverted video could look ready.** Once an activity held any other
+  video, the file API returned the area's folder for a video with no file name, so
+  the video was listed with no file behind it and no "converting" notice appeared.
+- **A failed video conversion looked as if nothing had been uploaded.** Videos
+  that are not converted are not listed, so a teacher who uploaded for a learner
+  saw no change at all, and a learner was told "being converted" forever. The
+  scores table now shows *Converting...* or *Conversion failed* next to the upload
+  button for the teacher and the learner, and the upload page and the learner's
+  page show the same as a notice. A conversion counts as failed when it left an
+  error, when its source file is gone, or when it has not finished after an hour.
+
+### Language packs (release 1.3.0-beta3, build `2026110200`)
+
+Text written directly in the code stayed in English whatever the user's
+language; it now comes from the language packs.
+
+#### Fixed
+- **Text moved to the language packs (English and Japanese):** the peer
+  assignment messages, the bulk upload status labels, the "Create or select
+  rubric" heading, "General Comments", the Peer / Teacher / Self labels on the
+  mobile comments, "Notify student", "Delete video", "Save and return to
+  settings", the submission status heading, the 0-100 grade error, the embedded
+  video title and the name of the rubric worksheet in the export.
+- **The heading on the advanced grading page changes in every language.** It
+  was compared with the English text "Advanced grading", so it never changed in
+  a translated site.
+- **Japanese:** the 38 strings that were missing are translated.
+- **"Processing recording..." label on iOS.** The string did not exist, so the
+  button kept showing "Stop Recording" while the file was processed.
+
+#### Changed
+- Capitalisation: "save and return to settings", "notify student" and
+  "Delete Video" are now "Save and return to settings", "Notify student" and
+  "Delete video".
+
+#### Added
+- `tests/lang_test.php` fails when the English and Japanese packs have different
+  keys or placeholders, or when the code uses a string that does not exist.
+
+#### Known limitations
+- Technical details appended to recording errors, such as "(recorder failed to
+  start ...)", stay in English for support purposes.
+
+### AI speech feedback, stage 1: audio only (release 1.3.0-beta2, build `2026102700`)
+
+Agreed at the October 2026 meeting: the first year of AI feedback works on
+audio only, so no video leaves the site. 1.3.0-beta (build `2026102601`)
+was tried on the demo site with real AWS services on 2026-10-26; beta2
+fixes what that run showed and adds course backups (see *Changed in
+1.3.0-beta2* below). It also fixes older backup and restore bugs that
+affect every activity, not only AI feedback (*Fixed in 1.3.0-beta2*).
+
+#### Added
+- **AI speech feedback page.** When the activity setting *Give learners AI
+  feedback on their speech* is on, learners record themselves in the
+  browser (audio only) or upload an audio file. The recording is
+  transcribed and the site's AI provider comments on the transcript: the
+  learner's own words are shown with good phrases (S1, S2...) and weak
+  phrases (I1, I2...) marked, followed by the numbered comments, a
+  suggested rewording, a next step, and a checklist of the teacher's
+  target words. Learners can retry as often as they like; practice does
+  not change any grade.
+- **Teacher settings:** task and criteria for the AI, target words (checked
+  exactly by the module, not by the AI), language spoken, language of the
+  feedback (default: each learner's own language).
+- **Teacher overview** of every learner's attempts, feedback ready and
+  feedback read, with each attempt's recording, transcript and feedback,
+  for following engagement.
+- **Site settings** for the transcription service: any OpenAI-compatible
+  `/audio/transcriptions` endpoint (OpenAI, a gateway, or a self-hosted
+  Whisper server), API key and model. With OpenAI's endpoint and no key
+  of its own, the key of Moodle's OpenAI AI provider is reused; that key
+  is never sent to another host.
+- **Amazon Web Services option** (decided at the October 2026 meeting, so
+  data goes through a service that does not train on it): the written
+  feedback can come from **Amazon Bedrock** (Converse API; default model
+  `jp.anthropic.claude-haiku-5-5`, which keeps requests in Japan) and the
+  transcription from **Amazon Transcribe** (batch job through the site's S3
+  bucket; the recording, the transcript file and the job are deleted as
+  soon as the text is read). Both use one IAM access key set in the plugin
+  settings; requests are signed with Signature Version 4 in the plugin, so
+  no AWS SDK is needed. README.md lists the AWS resources and the IAM
+  policy the key needs.
+- New table `videoassessment_aifb_attempts`, file area `aifbaudio`, web
+  services `mod_videoassessment_process_ai_feedback` and
+  `mod_videoassessment_get_ai_feedback_status`, ad-hoc task
+  `process_ai_feedback`.
+
+#### Changed in 1.3.0-beta2
+- **Overlapping quotes are marked.** When the AI quotes the same words as
+  a strength and as an improvement (Claude Haiku 5.5 did so on the demo
+  site despite being told not to), the shared words now carry both marks,
+  in green over orange with a dashed underline, followed by both numbers.
+  Before, the second quote was left unmarked and only its comment showed.
+  A quote inside a longer one splits the longer mark around it, and a
+  phrase that occurs twice is marked at the occurrence not yet taken.
+- **Course backups include the attempts.** With user data, a backup now
+  holds every attempt's transcript, feedback, status and times, and its
+  recording (file area `aifbaudio`); restore maps them to the restored
+  learners. An attempt that was being processed comes back queued and is
+  processed again the next time the learner (or a teacher) opens it;
+  nothing is sent to the AI during the restore itself. Without user data
+  only the activity settings are copied, as before.
+- The *Access key ID* and *Bedrock model* setting descriptions now say to
+  allow a changed model in the IAM policy too, and to refuse the key from
+  anywhere but the Moodle server, because AWS keys do not expire.
+- **Moodle 5.3 is supported** (`$plugin->supported = [405, 503]`). The CI
+  matrix adds `MOODLE_503_STABLE` and runs PostgreSQL 17, which Moodle 5.3
+  requires; MariaDB 11.4 already met its minimum. Moodle 5.3 refuses to
+  install a module that still declares `FEATURE_GROUPMEMBERSONLY`, which
+  core has ignored since Moodle 2.8, so `videoassessment_supports()` no
+  longer declares it.
+- `aifeedbacklang` and `aitranscribelang` no longer declare `DEFAULT=""`.
+  XMLDB printed a debugging message for it on every install. The database
+  is unchanged (NOT NULL char columns still get the default `''`), so no
+  upgrade step is needed.
+- On Moodle 5.1 and later the teacher's detail of a failed AI request
+  showed only the code (for example "429"), because 5.1 moved the reason
+  to a separate field. It now shows the code and the reason on every
+  version.
+
+#### Fixed in 1.3.0-beta2 (backup and restore, all earlier releases)
+- **Most activity settings were lost on restore.** The 1.1.8 backup held
+  only 16 of the activity's 88 settings, so a restored or duplicated activity
+  fell back to the defaults for, among others, the class and training
+  assessments, the open, due and cut-off dates, the allowed video sources,
+  the notification and reminder e-mails and their templates, the fairness
+  bonuses and the pass grade. Every setting is now backed up. The dates
+  move with the course start date like those of core activities.
+- **Assessments lost their rubric.** Restore looked for
+  `grade_items/grade_item` under the wrong path (`gradeitems/gradeitem`),
+  so no grade item was restored, every restored grade pointed at item 0,
+  and rubric fillings were not linked to anything. Grade items are now
+  restored and mapped for core's grading restore, so the restored rubric
+  fillings belong to the right learner and assessor again.
+- **Peer assignments were not backed up**, although restore expected them.
+- **Restored data that was left out:** the class and training parts of the
+  aggregated grades (`gradebeforeclass`, `gradebeforetraining`,
+  `passtraining`), the *notify student* flag of an assessment, the files
+  attached to assessment comments, the files in the activity description,
+  the report visits behind *New Report Available / Report Viewed* (1.2.0),
+  and each video's `tmpname`. `tmpname` is `Youtube` for an external video
+  link, so a restored link was taken for an uploaded file that does not
+  exist and was not shown.
+- **The training video is linked again** when user data is restored.
+  Without user data the training video is not copied: it is stored with
+  the learners' videos, and the restored activity has no training video.
+- Rows whose learner or assessor is not part of the restore are skipped
+  instead of being stored with user id 0, and every user referenced by
+  videos, peers, assessments, aggregated grades and report visits is now
+  annotated, so assessors who have left the course are kept.
+- Backups made with earlier releases do not contain what they left out;
+  restoring them still gives the defaults for those settings.
+
+#### Design notes
+- With *Moodle AI providers*, the written feedback goes through Moodle's AI
+  subsystem (*Generate text*): the site admin chooses the provider (OpenAI
+  or Azure OpenAI in Moodle 4.5) and every request is logged by Moodle.
+  Moodle 4.5 has no Bedrock provider, so Bedrock is called directly.
+  Either way learners must accept the site's AI usage policy before their
+  first recording.
+- Bedrock's speech-input models were tried for transcription first:
+  Voxtral is listed with speech input but answers "Model does not support
+  audio modality" in every region tried (October 2026), so Transcribe is
+  used.
+- A Transcribe job that has not finished after 4 minutes is not a failure:
+  the attempt is queued again and the next try picks up the same job.
+- Processing starts from the learner's browser right after the upload, so
+  feedback usually appears within a minute; the ad-hoc task finishes any
+  attempt the browser left (closed tab, time-out).
+- Privacy: attempts, transcripts, feedback and recordings are declared,
+  exported and deleted through the privacy API, and the transcription
+  service is declared as an external location.
+
+#### Known limitations
+- The recorder needs a browser with MediaRecorder (current Chrome, Edge,
+  Firefox, Safari); otherwise learners upload a file.
+- Amazon Transcribe may use audio to improve AWS services unless the AWS
+  organisation applies an AI services opt-out policy for Transcribe.
+  Speech recognisers also tend to "correct" grammar slips (a test phrase
+  "our team is build" came back as "our team has built"), so some errors
+  never reach the feedback.
+
+### Customer-requested 2026-07 fixes (release 1.2.0, build `2026101100`)
+
+> **Upgrade note.** Report visits were not recorded before 1.2.0, so after
+> upgrading every learner who already has peer or teacher feedback they
+> can see is shown as **New Report Available** until they open their
+> report once. A teacher score still held back by *Delayed Teacher Grade*
+> is labelled only once the learner has self-assessed and can see it.
+
+#### Added
+- **#1 New Report Available / Report Viewed.** The scores table shows a
+  yellow "New Report Available" label next to *See report* while a
+  learner has feedback they have not opened yet, and a green check with
+  "Report Viewed" once they have, for both the teacher and the learner.
+  Visits are stored in the new table `videoassessment_report_views`
+  (one row per learner and activity, `db/upgrade.php` step `2026101100`)
+  by `mod_videoassessment\report_tracker`. A report counts as updated
+  when a peer or teacher assessment is saved after the last visit; the
+  learner's own self-assessment does not count, and a teacher
+  assessment held back by *Delayed Teacher Grade* counts from the moment
+  the learner self-assesses (when it becomes visible to them). Opening
+  the report (or printing it) marks it as viewed; opening it also fires
+  `\mod_videoassessment\event\report_viewed` with the learner as
+  related user. The privacy provider declares, exports and deletes the
+  new table.
+- **#2 "Delete video / link and assessments" (teacher).** Once a video
+  has been assessed, the teacher's re-upload / re-embed button is
+  replaced by this button. After a confirmation dialog it deletes the
+  learner's video or link (the file is kept only if another learner
+  shares it), every self / peer / teacher / class assessment of it with
+  rubric fillings and feedback files, the aggregated and gradebook
+  grades, and the report visit, so the learner can upload again
+  (`va::reset_submission()`, action `resetsubmission`).
+
+#### Changed
+- **#2 Video locked once assessed.** Learners and teachers can delete,
+  re-upload or re-link a video freely until the first self, peer,
+  teacher or class assessment is saved (`va::has_started_assessment()`).
+  After that the learner's buttons disappear, and the upload page and
+  the delete action refuse the change (also for pages opened before the
+  assessment was saved). If the learner replaces the video while an
+  assessor has the assess form open, the assessor's submission is not
+  saved and they are asked to assess the current video (the form now
+  carries the id of the video it was opened for).
+- **#3 No self-assessment when Self weighting is 0%.** The learner's
+  *First assess* / *Assess again* button is removed, the self-assessment
+  URL redirects back with a notice, and the learner's thumbnail plays
+  the video in a popup instead of opening the assess screen.
+- **#4 Delayed Teacher Grade with Self weighting 0%.** There is no
+  self-assessment to wait for, so the learner sees the teacher score
+  straight away, and the total (for the teacher and the learner) appears
+  once the teacher has assessed instead of never. With self-assessment in
+  use the existing rule is unchanged. Peer assessors still never see the
+  teacher score or the total. Help texts of *Self weighting* and
+  *Delayed Teacher Grade* explain the 0% behaviour.
+- **#5 Peers ⇒ Peer Assessors.** The column header of the peer
+  assignment table on the activity settings page and on the Peers page
+  now reads "Peer Assessors" (new string `peerassessors`).
+
+#### Security
+- A learner can no longer open another learner's report by changing the
+  `userid` of `view.php?action=report`, nor print other learners'
+  reports through `print.php` (without a `userid` it printed every
+  learner's report).
+- The report and the printed report no longer show a learner the
+  teacher's score, comments and the total while *Delayed Teacher Grade*
+  still hides the teacher's rubric from them (the printed report ignored
+  the setting altogether).
+- `action=deletevideo` now checks that the video belongs to the activity
+  and, for learners, to themselves.
+
 ## [1.1.8] - 2026-06-28
 
 ### Added
