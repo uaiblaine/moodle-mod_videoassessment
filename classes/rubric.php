@@ -59,7 +59,7 @@ class rubric {
      * @param array|null $gradingareas Optional array of specific grading areas to initialize
      * @return void
      */
-    public function __construct(va $va, array $gradingareas = null) {
+    public function __construct(va $va, ?array $gradingareas = null) {
         $this->managers = new \stdClass();
         $this->controllers = new \stdClass();
 
