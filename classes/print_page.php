@@ -102,9 +102,10 @@ class print_page {
         $userid = optional_param('userid', 0, PARAM_INT);
 
         $rubric = new rubric($this->va);
+        $islearner = !$this->va->is_teacher();
 
         if ($userid) {
-            $users = [$DB->get_record('user', ['id' => $userid], 'id, lastname, firstname')];
+            $users = [\core_user::get_user($userid, '*', MUST_EXIST)];
         } else {
             $users = $this->va->get_students();
         }
@@ -132,6 +133,8 @@ class print_page {
                 if (!$gradingstatus->$timing) {
                     continue;
                 }
+                // Same Delayed Teacher Grade rule as the on-screen report.
+                $hideteacher = $islearner && $this->va->is_teacher_grade_hidden_from_learner($usergrades, $timing);
 
                 $o .= $OUTPUT->heading($this->va->str('allscores'), 3);
                 $timinggrades = [];
@@ -165,6 +168,9 @@ class print_page {
                         $gradeitems = $this->va->get_grade_items($gradingarea, $userid);
                         if (!is_null($gradeitems) && !empty($gradeitems)) {
                             foreach ($gradeitems as $gradeitem) {
+                                if ($gradertype == 'teacher' && $hideteacher) {
+                                    continue;
+                                }
                                 $o .= $controller->render_grade($PAGE, $gradeitem->id, $gradinginfo, '', false);
                                 $timinggrades[] = \html_writer::tag(
                                     'span',
@@ -179,17 +185,13 @@ class print_page {
                 }
 
                 // Adtis.
-                $o .= $OUTPUT->heading("General Comments");
+                $o .= $OUTPUT->heading(get_string('generalcomments', 'videoassessment'));
                 $o .= \html_writer::start_tag('div', ['class' => 'card  card-body']);
                 foreach ($this->va->gradertypes as $gradertype) {
                     if (
                         $gradertype == 'training'
                         || $gradertype == 'class'
-                        || (
-                            $this->va->va->class
-                            && $gradertype == 'class'
-                            && !has_capability('mod/videoassessment:grade', $this->va->context)
-                        )
+                        || ($gradertype == 'teacher' && $hideteacher)
                     ) {
                         continue;
                     }
@@ -241,33 +243,11 @@ class print_page {
                     . \html_writer::end_tag('div');
 
                 if ($timinggrades) {
-                    $totalscore = ' ='
-                        . \html_writer::start_tag('div', ['class' => 'comment-grade'])
-                        . '<span class="comment-score-text">'
-                        . $this->va::str('totalscore')
-                        . '</span><span class="comment-score">'
-                        . (int) $usergrades->{'grade' . $timing}
-                        . '</span>'
-                        . \html_writer::end_tag('div');
-                    $fairnessbonus = '<span  class="fairness">+</span> '
-                        . \html_writer::start_tag('div', ['class' => 'comment-grade fairness'])
-                        . '<span class="comment-score-text" >'
-                        . '+' . $this->va::str('fairnessbonus')
-                        . '</span><span class="comment-score">'
-                        . (int) $usergrades->fairnessbonus
-                        . '</span>'
-                        . \html_writer::end_tag('div');
-                    $finalscore = ' = '
-                        . \html_writer::start_tag('div', ['class' => 'comment-grade'])
-                        . '<span class="comment-score-text">'
-                        . $this->va::str('finalscore')
-                        . '</span><span class="comment-score">'
-                        . (int) $usergrades->finalscore
-                        . '</span>'
-                        . \html_writer::end_tag('div');
                     $finalgradetext = get_string('grade', 'videoassessment') . ': '
-                        . implode(', ', $timinggrades)
-                        . $totalscore . $fairnessbonus . $finalscore;
+                        . implode(', ', $timinggrades);
+                    if (!$islearner || $this->va->is_total_visible($usergrades, $timing)) {
+                        $finalgradetext .= $this->va->render_total_score($usergrades, $timing);
+                    }
                     $o .= $OUTPUT->container($finalgradetext, 'finalgrade');
                 }
             }
